@@ -1,0 +1,1 @@
+LD_LIBRARY_PATH = /root/anaconda3/envs/lyra2/lib:/root/anaconda3/envs/lyra2/lib/python3.10/site-packages/torch/lib:/root/anaconda3/envs/lyra2/lib/python3.10/site-packages/nvidia/cuda_runtime/lib:/root/anaconda3/envs/lyra2/lib/python3.10/site-packages/nvidia/cudnn/lib
