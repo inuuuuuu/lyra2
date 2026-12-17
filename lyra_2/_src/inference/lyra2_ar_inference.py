@@ -136,7 +136,10 @@ def _decode_new_latent_chunk(
     # reused by the streaming VAE.  Isolate VAE decode on PyTorch's native CUDA
     # convolution path, matching the released Lyra inference scripts.  Tensor
     # shapes, weights, dtype, and causal computation remain unchanged.
-    torch.backends.cudnn.enabled = False
+    # [3090 24GB 수정] cuDNN을 끄면 conv3d가 im2col 경로로 7.71GiB 임시 버퍼를 만들어 OOM.
+    # 이 스크립트는 cuDNN을 전역으로 꺼 두므로(zoomgs:53) 다른 conv가 plan cache를 채우지 않음 →
+    # VAE decode에서만 cuDNN을 켜고 benchmark는 끈 채로 사용. (원래: enabled = False)
+    torch.backends.cudnn.enabled = True
     torch.backends.cudnn.benchmark = False
     decode_device = torch.device(vae_device)
     if decode_device.type == "cuda":
@@ -497,6 +500,10 @@ class Lyra2InferencePipeline:
         init_video = first_frame.repeat(1, 1, self.repeat_pixels, 1, 1)
         self.history_frames = init_video
         _, self.vae_wrap, self.vae_core = _get_vae_handles(model)
+        if bool(getattr(args, "offload_vae", False)):
+            # [수정] 이전 방향(줌인) 생성 후 encoder가 CPU에 남아 있으면 아래 encode에서 device 불일치 오류
+            # → AR 스텝(autoregressive_step)과 같은 방식으로 encode 전에 GPU로 올림 (끝나면 아래에서 다시 CPU로 내림)
+            _move_vae_encoder(self.vae_core, model.tensor_kwargs.get("device", "cuda"))
         self.history_latents, self.enc_feat_cache = _prime_encoder_cache_with_history(
             init_video, self.vae_wrap, self.vae_core, model, args.offload
         )

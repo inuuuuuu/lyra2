@@ -36,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from lyra_2._ext.imaginaire.utils import log, misc
+from lyra_2._ext.imaginaire.utils import log, misc, distributed
 from lyra_2._ext.imaginaire.visualize.video import save_img_or_video
 from lyra_2._src.inference.lyra2_ar_inference import (
     save_output,
@@ -170,7 +170,8 @@ def parse_arguments() -> argparse.Namespace:
                         help="Frames for zoom-out. Falls back to --num_frames if not set.")
     parser.add_argument("--resolution", type=str, default="480,832", help="H,W")
     parser.add_argument("--context_parallel_size", type=int, default=1)
-    parser.add_argument("--lora_paths", type=str, nargs="+",
+    parser.add_argument("--fsdp_size", type=int, default=1) # 가중치 몇 조각으로 나눌지 
+    parser.add_argument("--lora_paths", type=str, nargs="*",
                         default=["checkpoints/lora/realism_boost.safetensors",
                                  "checkpoints/lora/detail_enhancer.safetensors"])
     parser.add_argument("--lora_weights", type=float, nargs="+", default=[0.4, 0.4])
@@ -231,6 +232,10 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--disable_cache_update", action="store_true")
     parser.add_argument("--multiview_ids", type=int, nargs="+", default=None)
     parser.add_argument("--offload_da3_diffusion", action="store_true")
+    # DA3 깊이 모델을 평소엔 CPU에 두고 쓸 때만 GPU로 (lyra2_ar_inference.py가 getattr로 읽음)
+    parser.add_argument("--offload_da3_model", action="store_true")
+    # VAE를 안 쓸 때 CPU에 둠 (lyra2_ar_inference.py:510, :831이 getattr로 읽음)
+    parser.add_argument("--offload_vae", action="store_true")
 
     return parser.parse_args()
 
@@ -490,17 +495,19 @@ if __name__ == "__main__":
     args = parse_arguments()
     _apply_dmd_defaults(args)
 
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
     process_group = None
-    if args.context_parallel_size > 1:
-        import imaginaire
+    if world_size > 1: # 프로세스 여러개일 때 (ex. 4 GPU)
         from megatron.core import parallel_state
-        imaginaire.utils.distributed.init()
-        parallel_state.initialize_model_parallel(context_parallel_size=args.context_parallel_size)
-        process_group = parallel_state.get_context_parallel_group()
+        distributed.init() # 4개 프로세스 연결 (원래 코드의 `import imaginaire`는 존재하지 않는 경로라 수정)
+        parallel_state.initialize_model_parallel(context_parallel_size=args.context_parallel_size) # CP 그룹 분할
+        if args.context_parallel_size > 1:
+            process_group = parallel_state.get_context_parallel_group() # CP 그룹 반환
 
     os.makedirs(args.output_path, exist_ok=True)
-    misc.set_random_seed(seed=args.seed, by_rank=True)
-
+    # misc.set_random_seed(seed=args.seed, by_rank=True)
+    misc.set_random_seed(seed=args.seed, by_rank=False)
+    
     # Negative prompt embeddings
     negative_prompt_data = torch.load(
         "checkpoints/text_encoder/negative_prompt.pt", map_location="cpu", weights_only=False
@@ -508,8 +515,9 @@ if __name__ == "__main__":
 
     # Load Lyra2 model
     experiment_opts = [
-        "model.config.use_mp_policy_fsdp=False",
-        "model.config.keep_original_net_dtype=False",
+        "model.config.use_mp_policy_fsdp=False",            # FSDP의 혼합 정밀도 사용 여부  
+        "model.config.keep_original_net_dtype=False",       # 모델의 dtype 변경 여부 (fp32 -> fp16)
+        f"model.config.fsdp_shard_size={args.fsdp_size}",   # 모델의 가중치 분할 크기← 추가
     ]
     if args.lora_paths:
         experiment_opts += ["model.config.net.postpone_checkpoint=True"]
@@ -517,7 +525,7 @@ if __name__ == "__main__":
         config_file="lyra_2/_src/configs/config.py",
         experiment_name=args.experiment,
         checkpoint_path=args.checkpoint_dir,
-        enable_fsdp=False,
+        enable_fsdp=args.fsdp_size > 1,                       # ← False에서 변경
         instantiate_ema=False,
         load_ema_to_reg=False,
         experiment_opts=experiment_opts,
@@ -561,6 +569,10 @@ if __name__ == "__main__":
         device=da3_device,
     )
     da3_model.eval()
+    if args.offload_da3_model:
+        # 생성/VAE 중 GPU 메모리 확보를 위해 평소엔 CPU에 둠
+        da3_model.to("cpu")
+        torch.cuda.empty_cache()
 
     # Optionally load MoGe model for depth scale alignment
     moge_model = None
@@ -596,8 +608,9 @@ if __name__ == "__main__":
             continue
 
         log.info(f"Processing [{img_idx}]: {img_path}", rank0_only=True)
-        misc.set_random_seed(seed=args.seed, by_rank=True)
-
+        # misc.set_random_seed(seed=args.seed, by_rank=True)
+        misc.set_random_seed(seed=args.seed, by_rank=False)
+        
         # Read image
         bgr = cv2.imread(img_path)
         if bgr is None:
@@ -608,11 +621,16 @@ if __name__ == "__main__":
 
         # Step 1: Depth & intrinsics
         log.info("Running DA3 single-image depth...", rank0_only=True)
+        if args.offload_da3_model:
+            da3_model.to(desired_device)
         image_chw01, depth_hw, K_33, mask_hw = _da3_infer_depth_intrinsics_single(
             da3_model=da3_model,
             img_rgb_uint8=rgb_t,
             target_hw=(target_h, target_w),
         )
+        if args.offload_da3_model:
+            da3_model.to("cpu")
+            torch.cuda.empty_cache()
         H, W = image_chw01.shape[-2:]
 
         # Step 1b: Optionally align DA3 depth to MoGe scale
@@ -690,7 +708,14 @@ if __name__ == "__main__":
         # Step 2b: T5 embeddings
         from lyra_2._src.inference.get_t5_emb import get_umt5_embedding, get_umt5_embedding_offloaded
         if args.offload_when_prompt:
-            t5 = get_umt5_embedding_offloaded(caption, device=desired_device).to(dtype=desired_dtype)
+            # T5(약 11GB)를 GPU로 올리면 FSDP+CP 환경(3090 24GB)에서 OOM → CPU에서 계산 후 결과만 GPU로
+            # 4개 rank가 동시에 CPU에 T5를 만들면 RAM(125GB) 부족으로 SIGKILL → rank0만 계산하고 결과를 broadcast
+            t5_obj = [None]
+            if distributed.is_rank0():
+                t5_obj[0] = get_umt5_embedding_offloaded(caption, device="cpu").to(dtype=desired_dtype)
+            if world_size > 1:
+                torch.distributed.broadcast_object_list(t5_obj, src=0)
+            t5 = t5_obj[0].to(device=desired_device, dtype=desired_dtype)
         else:
             t5 = get_umt5_embedding(caption, device=desired_device).to(dtype=desired_dtype)
         if t5.dim() == 2:
@@ -764,42 +789,47 @@ if __name__ == "__main__":
             log.warning(f"Both zoom-in and zoom-out failed for {img_path}", rank0_only=True)
             continue
 
-        # Save individual direction videos
-        for tag, res in [("zoom_in", result_in), ("zoom_out", result_out)]:
-            if res is None:
-                continue
-            vid_stem = os.path.join(per_image_dir, tag)
-            to_show = []
-            if res.get("warp_video") is not None:
-                to_show.append(res["warp_video"])
-            to_show.append(res["video"])
-            save_output(to_show, vid_stem + ".mp4")
-            log.info(f"Saved {tag} video: {vid_stem}.mp4", rank0_only=True)
+        # 저장은 rank0만 (모든 rank가 같은 결과를 갖고 있으므로 한 번만 쓰면 됨)
+        if distributed.is_rank0():
+            # Save individual direction videos
+            for tag, res in [("zoom_in", result_in), ("zoom_out", result_out)]:
+                if res is None:
+                    continue
+                vid_stem = os.path.join(per_image_dir, tag)
+                to_show = []
+                if res.get("warp_video") is not None:
+                    to_show.append(res["warp_video"])
+                to_show.append(res["video"])
+                save_output(to_show, vid_stem + ".mp4")
+                log.info(f"Saved {tag} video: {vid_stem}.mp4", rank0_only=True)
 
-        # Combine zoom-out (reversed) + zoom-in into a single video
-        videos_to_combine = []
-        if result_out is not None:
-            videos_to_combine.append(result_out["video"].flip(dims=[2]))
-        if result_in is not None:
-            videos_to_combine.append(result_in["video"])
+            # Combine zoom-out (reversed) + zoom-in into a single video
+            videos_to_combine = []
+            if result_out is not None:
+                videos_to_combine.append(result_out["video"].flip(dims=[2]))
+            if result_in is not None:
+                videos_to_combine.append(result_in["video"])
 
-        combined_video = torch.cat(videos_to_combine, dim=2)  # [B, C, T_total, H, W]
-        log.info(f"Combined video: {combined_video.shape[2]} frames from both directions", rank0_only=True)
+            combined_video = torch.cat(videos_to_combine, dim=2)  # [B, C, T_total, H, W]
+            log.info(f"Combined video: {combined_video.shape[2]} frames from both directions", rank0_only=True)
 
-        combined_01 = (combined_video[0].clamp(-1, 1) * 0.5 + 0.5).float().cpu()
-        save_img_or_video(combined_01, combined_video_path.replace(".mp4", ""), fps=args.fps)
-        log.info(f"Saved combined video: {combined_video_path}", rank0_only=True)
+            combined_01 = (combined_video[0].clamp(-1, 1) * 0.5 + 0.5).float().cpu()
+            save_img_or_video(combined_01, combined_video_path.replace(".mp4", ""), fps=args.fps)
+            log.info(f"Saved combined video: {combined_video_path}", rank0_only=True)
 
-        per_image_combined = os.path.join(per_image_dir, "combined")
-        save_img_or_video(combined_01, per_image_combined, fps=args.fps)
+            per_image_combined = os.path.join(per_image_dir, "combined")
+            save_img_or_video(combined_01, per_image_combined, fps=args.fps)
 
-        del combined_video, combined_01
+            del combined_video, combined_01
+
+        # rank0 저장이 끝날 때까지 모든 rank 대기 (if 밖에 있어야 함: 모든 rank가 도달해야 풀림)
+        distributed.barrier()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()
 
     # Clean up distributed
-    if args.context_parallel_size > 1:
+    if world_size > 1:
         from megatron.core import parallel_state
         parallel_state.destroy_model_parallel()
         try:

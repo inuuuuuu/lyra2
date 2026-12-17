@@ -344,7 +344,25 @@ class WanSelfAttention(nn.Module):
 
         q, k, v = qkv_fn(x, x_kq)
 
-        x = self.attn_op(rope_apply(q, video_size, freqs), rope_apply(k, video_size, freqs), v, video_size)
+        ulysses_group = getattr(self, "_ulysses_group", None)
+        if ulysses_group is not None:
+            # Ulysses CP: 토큰 분할 → (all-to-all) → 헤드 분할로 전체 토큰 어텐션 → (all-to-all) → 토큰 분할
+            from lyra_2._src.utils.context_parallel import ulysses_head_to_seq, ulysses_seq_to_head
+
+            total_len = getattr(self, "_ulysses_total_len", None)  # 네트워크 forward에서 설정 (분할 전 전체 토큰 수)
+            if total_len is None:
+                total_len = torch.tensor([s], device=x.device, dtype=torch.long)
+                torch.distributed.all_reduce(total_len, group=ulysses_group)
+                total_len = int(total_len.item())
+            q = ulysses_seq_to_head(rope_apply(q, video_size, freqs), total_len, ulysses_group)
+            k = ulysses_seq_to_head(rope_apply(k, video_size, freqs), total_len, ulysses_group)
+            v = ulysses_seq_to_head(v, total_len, ulysses_group)
+            h = n // ulysses_group.size()
+            x = self._ulysses_attn_op(q, k, v, None).reshape(b, total_len, h, d)
+            del q, k, v
+            x = ulysses_head_to_seq(x, ulysses_group)
+        else:
+            x = self.attn_op(rope_apply(q, video_size, freqs), rope_apply(k, video_size, freqs), v, video_size)
 
         # output
         x = x.flatten(2)
@@ -353,6 +371,19 @@ class WanSelfAttention(nn.Module):
 
     def set_context_parallel_group(self, process_group, ranks, stream):
         self.attn_op.set_context_parallel_group(process_group, ranks, stream, cp_comm_type=self.cp_comm_type)
+
+    def set_ulysses_group(self, process_group):
+        """TE CP 대신 Ulysses(all-to-all) CP 사용. 헤드를 cp개로 나눠 맡으므로 헤드 수 = num_heads/cp인 어텐션 연산을 따로 둔다."""
+        cp_size = process_group.size()
+        assert self.num_heads % cp_size == 0, f"num_heads {self.num_heads} must be divisible by cp_size {cp_size}"
+        h = self.num_heads // cp_size
+        # 파라미터 없는 연산이라 FSDP 대상에서 빼려고 서브모듈로 등록하지 않음
+        object.__setattr__(
+            self,
+            "_ulysses_attn_op",
+            SelfAttnOp(h, self.head_dim, num_gqa_groups=h, attention_dropout=0, qkv_format="bshd", attn_mask_type="no_mask"),
+        )
+        object.__setattr__(self, "_ulysses_group", process_group)
 
 
 class WanT2VCrossAttention(WanSelfAttention):

@@ -43,6 +43,8 @@ from einops import repeat
 from lyra_2._src.utils.context_parallel import (
     split_inputs_cp,
     cat_outputs_cp_with_grad,
+    split_inputs_cp_uneven,
+    cat_outputs_cp_uneven,
 )
 from torch.distributed import ProcessGroup, get_process_group_ranks
 
@@ -138,14 +140,19 @@ class Lyra2AttentionBlock(nn.Module):
     def _sincos_embed(x: torch.Tensor, multires: int) -> torch.Tensor:
         if multires <= 0:
             return x
-        x_float = x.float()
-        embeds = []
+        # [3090 24GB 수정] 원래는 fp32 조각 2*multires개를 리스트에 모은 뒤 torch.cat으로 fp32 사본을 하나 더
+        # 만들고 마지막에 x.dtype으로 변환 → 큰 fp32 버퍼가 동시에 여러 개 생겨 OOM.
+        # 결과 자리(x.dtype)를 먼저 만들고, 각 조각을 fp32로 계산해 바로 채워 넣음.
+        # 채널 순서 [sin(f0), cos(f0), sin(f1), cos(f1), ...]와 값(fp32 계산 → x.dtype 변환)은 원래와 동일.
+        C = x.shape[-1]
+        out = torch.empty(*x.shape[:-1], 2 * int(multires) * C, dtype=x.dtype, device=x.device)
         for i in range(int(multires)):
             freq = (2.0 ** i) * math.pi
-            embeds.append(torch.sin(x_float * freq))
-            embeds.append(torch.cos(x_float * freq))
-        out = torch.cat(embeds, dim=-1)
-        return out.type_as(x)
+            xf = x.float() * freq
+            out[..., (2 * i) * C:(2 * i + 1) * C] = torch.sin(xf)
+            out[..., (2 * i + 1) * C:(2 * i + 2) * C] = torch.cos(xf)
+            del xf
+        return out
 
     def forward(
         self,
@@ -939,25 +946,23 @@ class Lyra2WanModel(WeightTrainingStat):
         # Context Parallel after Lyra2 patchify: split tokens along L if enabled
         cp_enabled = getattr(self, "is_context_parallel_enabled", False)
         cp_group = getattr(self, "cp_group", None)
+        cp_total_len = None
         if cp_enabled and cp_group is not None:
+            # [수정] Ulysses CP: 토큰 수가 cp_size로 나누어떨어지지 않아도 되도록 균등하지 않게 분할
+            # (원래 코드는 L % cp_size == 0 을 요구하고, TE CP는 L % (2*cp_size) == 0 까지 요구 → 38,246 토큰에서 실패)
             L = x_tokens.size(1)
-            cp_size = cp_group.size()
-            assert L % cp_size == 0, f"Token length {L} must be divisible by cp_size {cp_size}"
-            assert freqs_tokens.shape[0] % cp_size == 0, (
-                f"Freq tokens length {freqs_tokens.shape[0]} must be divisible by cp_size {cp_size}"
-            )
-            x_tokens = split_inputs_cp(x_tokens, seq_dim=1, cp_group=cp_group)
-            freqs_tokens = split_inputs_cp(freqs_tokens, seq_dim=0, cp_group=cp_group)
+            assert freqs_tokens.shape[0] == L, f"Freq tokens length {freqs_tokens.shape[0]} != token length {L}"
+            cp_total_len = L
+            x_tokens = split_inputs_cp_uneven(x_tokens, seq_dim=1, cp_group=cp_group)
+            freqs_tokens = split_inputs_cp_uneven(freqs_tokens, seq_dim=0, cp_group=cp_group)
             if camera_tokens is not None:
-                assert camera_tokens.size(1) % cp_size == 0, (
-                    f"Camera tokens length {camera_tokens.size(1)} must be divisible by cp_size {cp_size}"
-                )
-                camera_tokens = split_inputs_cp(camera_tokens, seq_dim=1, cp_group=cp_group)
+                assert camera_tokens.size(1) == L, f"Camera tokens length {camera_tokens.size(1)} != token length {L}"
+                camera_tokens = split_inputs_cp_uneven(camera_tokens, seq_dim=1, cp_group=cp_group)
             if buffer_tokens is not None:
-                assert buffer_tokens.size(1) % cp_size == 0, (
-                    f"Buffer tokens length {buffer_tokens.size(1)} must be divisible by cp_size {cp_size}"
-                )
-                buffer_tokens = split_inputs_cp(buffer_tokens, seq_dim=1, cp_group=cp_group)
+                assert buffer_tokens.size(1) == L, f"Buffer tokens length {buffer_tokens.size(1)} != token length {L}"
+                buffer_tokens = split_inputs_cp_uneven(buffer_tokens, seq_dim=1, cp_group=cp_group)
+            for block in self.blocks:  # 어텐션의 all-to-all에 필요한 전체 토큰 수 전달
+                object.__setattr__(block.self_attn, "_ulysses_total_len", L)
 
         with amp.autocast("cuda", dtype=torch.float32):
             e_B_D = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, t_B).float())
@@ -1001,7 +1006,7 @@ class Lyra2WanModel(WeightTrainingStat):
         x_B_L_D = self.head(x_B_L_D, e_B_D)
 
         if cp_enabled and cp_group is not None:
-            x_B_L_D = cat_outputs_cp_with_grad(x_B_L_D, seq_dim=1, cp_group=cp_group)
+            x_B_L_D = cat_outputs_cp_uneven(x_B_L_D, seq_dim=1, total_len=cp_total_len, cp_group=cp_group)
 
         x_gen = x_B_L_D[:, gen_start:gen_end]
         x_B_C_T_H_W = rearrange(
@@ -1075,13 +1080,9 @@ class Lyra2WanModel(WeightTrainingStat):
     def enable_context_parallel(self, process_group: Optional[ProcessGroup] = None):
         # For Lyra2, we split after patchify; disable CP inside rope embedder
         self.rope_position_embedding.disable_context_parallel()
-        cp_ranks = get_process_group_ranks(process_group)
+        # [수정] TE CP(p2p) 대신 Ulysses(all-to-all) CP 사용 — TE CP는 GPU당 토큰 수가 짝수여야 해서 38,246 토큰에서 불가
         for block in self.blocks:
-            block.self_attn.set_context_parallel_group(
-                process_group=process_group,
-                ranks=cp_ranks,
-                stream=torch.cuda.Stream(),
-            )
+            block.self_attn.set_ulysses_group(process_group)
 
         self._is_context_parallel_enabled = True
         self.cp_group = process_group
@@ -1090,6 +1091,9 @@ class Lyra2WanModel(WeightTrainingStat):
         # Lyra2 CP is applied post-patchify via token-splitting; simply drop the group flag
         self.cp_group = None
         self._is_context_parallel_enabled = False
+        for block in self.blocks:  # [수정] Ulysses 상태도 해제
+            object.__setattr__(block.self_attn, "_ulysses_group", None)
+            object.__setattr__(block.self_attn, "_ulysses_total_len", None)
 
     @property
     def is_context_parallel_enabled(self) -> bool:

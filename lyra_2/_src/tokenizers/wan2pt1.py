@@ -91,7 +91,16 @@ class CausalConv3d(nn.Conv3d):
         if padding[4] > 0:
             x = F.pad(x, padding)
 
-        return super().forward(x)
+        # [3090 24GB 수정] 추론 스크립트가 cuDNN을 전역으로 끄면(zoomgs:53) conv3d가 im2col 경로로
+        # 96ch x 27 x 4프레임 x 480x832 x 2B = 7.71GiB 임시 버퍼를 만들어 OOM. VAE의 모든 conv3d가
+        # 이 함수를 거치므로 여기서만 cuDNN을 켬(benchmark는 끔). 블록을 나가면 원래 설정으로 복원.
+        with torch.backends.cudnn.flags(
+            enabled=True,
+            benchmark=False,
+            deterministic=torch.backends.cudnn.deterministic,
+            allow_tf32=torch.backends.cudnn.allow_tf32,
+        ):
+            return super().forward(x)
 
 
 class RMS_norm(nn.Module):

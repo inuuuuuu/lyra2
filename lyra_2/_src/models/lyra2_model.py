@@ -1010,6 +1010,22 @@ class Lyra2Model(WANDiffusionModel):
         vae_core = vae_wrap.model         # WanVAE_ core
         temporal_window = vae_wrap.temporal_window
 
+        # 추론 스크립트가 cuDNN을 전역으로 끔(lyra2_zoomgs_inference.py:53) → conv3d가 PyTorch 기본 경로(im2col)로 돌아
+        # 96ch x 27(3x3x3) x 4프레임 x 480x832 x 2B = 7.71GiB 임시 버퍼를 만들어 3090(24GB)에서 OOM.
+        # encode 동안만 cuDNN을 켜서(benchmark는 끔) im2col 버퍼 없이 계산. 끝나면 원래 설정으로 복원.
+        with torch.backends.cudnn.flags(
+            enabled=True,
+            benchmark=False,
+            deterministic=torch.backends.cudnn.deterministic,
+            allow_tf32=torch.backends.cudnn.allow_tf32,
+        ):
+            return self._vae_encode_range_stream_impl(x_vid, start_t, end_t, skip_first_frame)
+
+    def _vae_encode_range_stream_impl(self, x_vid, start_t, end_t, skip_first_frame: bool = False):
+        vae_wrap = self.tokenizer.model   # WanVAE wrapper
+        vae_core = vae_wrap.model         # WanVAE_ core
+        temporal_window = vae_wrap.temporal_window
+
         feats = []
         # First frame handling only when starting from t=0 and not resuming from a prior cache
         if start_t == 0 and not bool(skip_first_frame):
